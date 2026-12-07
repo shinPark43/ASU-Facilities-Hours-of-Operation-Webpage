@@ -122,11 +122,14 @@ async function startServer() {
     await db.init();
     await tutoringDb.init();
     
-    // Daily scraper for facilities (library, recreation, dining, ram_tram)
+    // Daily scraper for facilities (library, recreation, ram_tram)
     // Runs at midnight CST every day
+    // Dining is excluded: dineoncampus.com's Cloudflare check blocks requests
+    // from cloud hosts like Railway. Dining hours are scraped locally instead
+    // and shipped via the committed backend/data/facilities.db.
     cron.schedule('0 0 * * *', async () => {
       console.log('🕐 Running daily facility scraper...');
-      const facilities = ['library', 'recreation', 'dining', 'ram_tram'];
+      const facilities = ['library', 'recreation', 'ram_tram'];
       
       for (const facility of facilities) {
         try {
