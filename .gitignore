@@ -6,3 +6,5 @@ node_modules/
 # SQLite WAL mode files (temporary files created automatically)
 *.db-shm
 *.db-wal
+# Contract test failure diagnostics (uploaded as CI artifacts)
+backend/contract-artifacts/

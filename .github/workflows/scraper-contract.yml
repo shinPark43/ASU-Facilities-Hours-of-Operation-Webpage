@@ -37,3 +37,12 @@ jobs:
     - name: Run scraper contract tests
       working-directory: backend
       run: npm run test:contract -- --ci --forceExit
+
+    - name: Upload diagnostics on failure
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: dining-contract-diagnostics
+        path: backend/contract-artifacts/
+        if-no-files-found: ignore
+        retention-days: 14
