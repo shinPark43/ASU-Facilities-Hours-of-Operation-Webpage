@@ -12,7 +12,8 @@ const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
  * Helper function to validate a time range
  * @param {string} startTime - e.g., "1:00 p.m."
  * @param {string} endTime - e.g., "8:00 p.m."
- * @returns {boolean} - true if the range is valid (start < end)
+ * @returns {boolean} - true if start < end, or if the range runs past
+ *   midnight (end is earlier than start and ends in the a.m., e.g. "12:00 PM - 12:30 AM")
  */
 const isValidTimeRange = (startTime, endTime) => {
   const toMinutes = (timeStr) => {
@@ -39,8 +40,106 @@ const isValidTimeRange = (startTime, endTime) => {
     return hours * 60 + minutes;
   };
 
-  return toMinutes(startTime) < toMinutes(endTime);
+  const start = toMinutes(startTime);
+  const end = toMinutes(endTime);
+  if (start < end) return true;
+
+  // Overnight range: closes after midnight (end is a.m. and earlier than start)
+  const endsInAM = !String(endTime).toLowerCase().includes('p');
+  return endsInAM && end < start;
 };
+
+/**
+ * Extract dining hours from the Dine On Campus "hours-of-operation" page.
+ *
+ * Runs inside the browser via page.evaluate(), so it must be self-contained:
+ * it may only use its `doc` argument / browser globals, never outer variables.
+ *
+ * Page structure (dineoncampus.com, Dec 2026):
+ *   table.location-hours-table
+ *     thead th            -> "Location", "Sun 6", "Mon 7", ...
+ *     tbody tr.hours-row
+ *       th[scope=row]     -> location name
+ *       td (one per day)  -> div.md:block > span[aria-label="<Name> Sun hours: 7:30a - 8:00p"]
+ *                            closed days contain svg[data-icon="ban"]
+ *
+ * @param {Document} [doc] - defaults to the page's global document
+ * @returns {Object<string, Object<string, string>>}
+ *   { location: { Sunday: "7:30 AM - 8:00 PM" | "Closed", ... } }
+ */
+function extractDiningHoursFromDocument(doc) {
+  doc = doc || document;
+  const diningData = {};
+
+  const dayMappings = {
+    'sun': 'Sunday', 'mon': 'Monday', 'tue': 'Tuesday',
+    'wed': 'Wednesday', 'thu': 'Thursday', 'fri': 'Friday', 'sat': 'Saturday'
+  };
+  const timePattern = /(\d{1,2}:\d{2})\s*([APap]\.?[Mm]?\.?)\s*-\s*(\d{1,2}:\d{2})\s*([APap]\.?[Mm]?\.?)/gi;
+
+  const tables = doc.querySelectorAll('table.location-hours-table');
+  if (tables.length === 0) {
+    console.log('No location-hours-table found - website structure may have changed');
+    return {};
+  }
+
+  tables.forEach((table) => {
+    // Map header column index -> day name ("Location" is column 0)
+    const dayColumns = {};
+    table.querySelectorAll('thead th, thead td').forEach((cell, index) => {
+      const cellText = (cell.textContent || '').trim().toLowerCase();
+      for (const [abbrev, fullDay] of Object.entries(dayMappings)) {
+        if (cellText.startsWith(abbrev)) {
+          dayColumns[index] = fullDay;
+          break;
+        }
+      }
+    });
+
+    table.querySelectorAll('tbody tr.hours-row').forEach((row) => {
+      const nameCell = row.querySelector('th[scope="row"]');
+      const location = ((nameCell && nameCell.textContent) || '').trim();
+      if (!location) return;
+      if (!diningData[location]) diningData[location] = {};
+
+      // Data cells exclude the row header, so header index = cell index + 1
+      row.querySelectorAll('td').forEach((cell, cellIndex) => {
+        const dayName = dayColumns[cellIndex + 1];
+        if (!dayName) return;
+
+        // Each cell renders hours twice (mobile + desktop); read only the desktop copy
+        const scope = cell.querySelector('div.md\\:block') || cell;
+
+        if (scope.querySelector('svg[data-icon="ban"], span[aria-label*="losed"]')) {
+          diningData[location][dayName] = 'Closed';
+          return;
+        }
+
+        const ranges = new Set();
+        scope.querySelectorAll('span[aria-label]').forEach((span) => {
+          const ariaLabel = span.getAttribute('aria-label') || '';
+          const sep = ariaLabel.indexOf(': ');
+          const timeText = sep > 0 ? ariaLabel.substring(sep + 2) : ariaLabel;
+          for (const m of timeText.matchAll(timePattern)) {
+            const startAMPM = m[2].toLowerCase().startsWith('a') ? 'AM' : 'PM';
+            const endAMPM = m[4].toLowerCase().startsWith('a') ? 'AM' : 'PM';
+            ranges.add(`${m[1]} ${startAMPM} - ${m[3]} ${endAMPM}`);
+          }
+        });
+
+        if (ranges.size > 0) {
+          diningData[location][dayName] = Array.from(ranges).join('\n');
+        } else {
+          const cellText = (scope.textContent || '').trim().toLowerCase();
+          diningData[location][dayName] =
+            (!cellText || cellText.includes('closed')) ? 'Closed' : 'Not available';
+        }
+      });
+    });
+  });
+
+  return diningData;
+}
 
 
 class ScraperManager {
@@ -285,14 +384,14 @@ class ScraperManager {
       page = await browser.newPage();
       await page.setUserAgent(this.userAgent);
       
-      await page.goto('https://new.dineoncampus.com/Angelo/hours-of-operation', { 
+      await page.goto(ScraperManager.DINING_URL, {
         waitUntil: 'networkidle0',
         timeout: 45000
       });
       
       try {
-        // Wait for the new website structure to load - based on actual HTML structure
-        await page.waitForSelector('td[data-v-25acc09a], [data-v-25acc09a], table', { timeout: 30000 });
+        // Wait for the hours tables to render (avoid hashed data-v-* attributes; they change on every site build)
+        await page.waitForSelector(ScraperManager.DINING_READY_SELECTOR, { timeout: 30000 });
       } catch (e) {
         throw new Error('Dining hours content not found - new website structure may have changed');
       }
@@ -575,168 +674,7 @@ class ScraperManager {
   }
 
   async extractDiningHours(page) {
-    return await page.evaluate(() => {
-      let diningData = {};
-      
-      console.log('Extracting dining hours from unified-hours-table structure...');
-      
-      // Look for ALL tables with unified-hours-table class (there are multiple!)
-      const tables = document.querySelectorAll('table.unified-hours-table');
-      
-      if (tables.length === 0) {
-        console.log('No unified-hours-table found - website structure may have changed');
-        return {};
-      }
-      
-      console.log('Found', tables.length, 'unified-hours-table tables');
-      
-      // Day name mappings
-      const dayMappings = {
-        'sun': 'Sunday', 'mon': 'Monday', 'tue': 'Tuesday', 
-        'wed': 'Wednesday', 'thu': 'Thursday', 'fri': 'Friday', 'sat': 'Saturday'
-      };
-      
-      // Process each table
-      tables.forEach((table, tableIndex) => {
-        console.log('Processing table', tableIndex);
-        
-        // Find header row to map day columns
-        const thead = table.querySelector('thead');
-        let dayColumns = {};
-        
-        if (thead) {
-          const headerCells = thead.querySelectorAll('th, td');
-          headerCells.forEach((cell, index) => {
-            const cellText = cell.textContent?.trim().toLowerCase() || '';
-            for (const [abbrev, fullDay] of Object.entries(dayMappings)) {
-              if (cellText.includes(abbrev)) {
-                dayColumns[index] = fullDay;
-                break;
-              }
-            }
-          });
-        }
-        
-        // Process tbody - new structure has pairs of rows: location-name-row + hours-row
-        const tbody = table.querySelector('tbody');
-        if (!tbody) {
-          console.log('No tbody found in table', tableIndex);
-          return;
-        }
-        
-        const rows = tbody.querySelectorAll('tr');
-        console.log('Table', tableIndex, '- Found rows:', rows.length);
-        
-        let currentLocation = null;
-        
-        for (let i = 0; i < rows.length; i++) {
-          const row = rows[i];
-          
-          // Check if this is a location-name-row
-          if (row.classList.contains('location-name-row')) {
-            // Extract location name from the link or h3
-            const locationLink = row.querySelector('a');
-            const locationH3 = row.querySelector('h3');
-            
-            if (locationLink) {
-              currentLocation = locationLink.textContent?.trim() || '';
-            } else if (locationH3) {
-              currentLocation = locationH3.textContent?.trim() || '';
-            }
-            
-            if (currentLocation) {
-              console.log('Found location:', currentLocation);
-              if (!diningData[currentLocation]) {
-                diningData[currentLocation] = {};
-              }
-            }
-          }
-          // Check if this is a hours-row
-          else if (row.classList.contains('hours-row') && currentLocation) {
-            console.log('Processing hours for:', currentLocation);
-            
-            // Get all cells in the hours row
-            const cells = row.querySelectorAll('td');
-            
-          cells.forEach((cell, cellIndex) => {
-            // Map data cell index to header index (header has "Location" at index 0, data doesn't)
-            const headerIndex = cellIndex + 1;
-            const dayName = dayColumns[headerIndex];
-            if (!dayName) return;
-            
-            // Check if location is closed - look for "Closed" text or ban icon
-            const closedSpan = cell.querySelector('span[aria-label*="Closed"]');
-            const banIcon = cell.querySelector('svg[data-icon="ban"]');
-            
-            if (closedSpan || banIcon) {
-              diningData[currentLocation][dayName] = 'Closed';
-              return;
-            }
-            
-            // Try to get hours from aria-label first (most reliable)
-            const ariaLabelSpans = cell.querySelectorAll('span[aria-label]');
-            let hoursFound = false;
-            
-            for (const span of ariaLabelSpans) {
-              const ariaLabel = span.getAttribute('aria-label') || '';
-              if (ariaLabel.toLowerCase().includes('closed')) {
-                diningData[currentLocation][dayName] = 'Closed';
-                hoursFound = true;
-                break;
-              }
-              
-              // Extract time from aria-label (format: "Location Day: 11:00a - 1:00p")
-              const colonSpaceIndex = ariaLabel.indexOf(': ');
-              if (colonSpaceIndex > 0) {
-                let timeText = ariaLabel.substring(colonSpaceIndex + 2).trim();
-                
-                // Look for time patterns
-                const timePattern = /(\d{1,2}:\d{2})\s*([APap]\.?[Mm]?\.?)\s*-\s*(\d{1,2}:\d{2})\s*([APap]\.?[Mm]?\.?)/gi;
-                const timeMatches = Array.from(timeText.matchAll(timePattern));
-                
-                if (timeMatches.length > 0) {
-                  const uniqueRanges = new Set();
-                  
-                  timeMatches.forEach(match => {
-                    const startHour = match[1];
-                    const startPeriod = match[2].toLowerCase();
-                    const endHour = match[3];
-                    const endPeriod = match[4].toLowerCase();
-                    
-                    const startAMPM = startPeriod.startsWith('a') ? 'AM' : 'PM';
-                    const endAMPM = endPeriod.startsWith('a') ? 'AM' : 'PM';
-                    
-                    const timeRange = `${startHour} ${startAMPM} - ${endHour} ${endAMPM}`;
-                    uniqueRanges.add(timeRange);
-                  });
-                  
-                  if (uniqueRanges.size > 0) {
-                    diningData[currentLocation][dayName] = Array.from(uniqueRanges).join('\n');
-                    hoursFound = true;
-                    break;
-                  }
-                }
-              }
-            }
-            
-            // Fallback: if no aria-label hours found, try cell text
-            if (!hoursFound) {
-              const cellText = cell.textContent?.trim() || '';
-              
-              if (cellText.toLowerCase().includes('closed') || !cellText) {
-                diningData[currentLocation][dayName] = 'Closed';
-              } else {
-                diningData[currentLocation][dayName] = 'Not available';
-              }
-            }
-          });
-          }
-        }
-      });
-      
-      console.log('Extraction complete. Found locations:', Object.keys(diningData));
-      return diningData;
-    });
+    return await page.evaluate(extractDiningHoursFromDocument);
   }
 
   async extractRamTramHours(page) {
@@ -1121,5 +1059,10 @@ class ScraperManager {
     }
   }
 }
+
+ScraperManager.DINING_URL = 'https://new.dineoncampus.com/Angelo/hours-of-operation';
+ScraperManager.DINING_READY_SELECTOR = 'table.location-hours-table tr.hours-row';
+ScraperManager.extractDiningHoursFromDocument = extractDiningHoursFromDocument;
+ScraperManager.isValidTimeRange = isValidTimeRange;
 
 module.exports = ScraperManager;
