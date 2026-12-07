@@ -1,0 +1,39 @@
+name: Scraper Contract
+
+# Live check that the dining scraper still understands dineoncampus.com.
+# Fails (and GitHub emails the repo owner) when the site's structure changes.
+
+on:
+  schedule:
+    - cron: '0 12 * * *'   # daily, 6:00 AM CST
+  workflow_dispatch:
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'backend/src/ScraperManager.js'
+      - 'backend/__tests__/contract/**'
+      - '.github/workflows/scraper-contract.yml'
+
+jobs:
+  contract:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'npm'
+        cache-dependency-path: backend/package-lock.json
+
+    - name: Install dependencies
+      working-directory: backend
+      run: npm ci
+
+    - name: Run scraper contract tests
+      working-directory: backend
+      run: npm run test:contract -- --ci --forceExit

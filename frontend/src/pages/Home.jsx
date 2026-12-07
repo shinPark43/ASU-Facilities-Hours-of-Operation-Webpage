@@ -93,6 +93,10 @@ const isCurrentlyRunning = (timeString, now) => {
   const endMins   = toMins(match[4], match[5], endPeriod);
   const nowMins   = now.getHours() * 60 + now.getMinutes();
 
+  // Overnight range (e.g. "12:00 PM - 12:30 AM"): open from start until midnight, then until end
+  if (endMins <= startMins) {
+    return nowMins >= startMins || nowMins < endMins;
+  }
   return nowMins >= startMins && nowMins < endMins;
 };
 
