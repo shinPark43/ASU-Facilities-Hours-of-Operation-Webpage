@@ -10,8 +10,7 @@
     "scrape": "node scripts/scraper.js",
     "test": "jest",
     "test:watch": "jest --watch",
-    "test:coverage": "jest --coverage",
-    "test:contract": "jest --testPathIgnorePatterns=/node_modules/ --testPathPatterns=contract"
+    "test:coverage": "jest --coverage"
   },
   "jest": {
     "testEnvironment": "node",
