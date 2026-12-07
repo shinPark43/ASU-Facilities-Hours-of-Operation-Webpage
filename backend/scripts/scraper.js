@@ -69,7 +69,10 @@ async function runScraper() {
     }
     
     console.log('\n🎉 Scraping completed successfully!');
-    
+
+    // Close the shared Puppeteer browser, otherwise it keeps the process alive
+    await scraper.closeBrowser();
+
     // Close database connections
     await db.close();
     await tutoringDb.close();
